@@ -1,6 +1,7 @@
 type PreviewBuildEnvironment = {
   context?: string;
   requested?: string;
+  productionRequested?: string;
   localQa?: string;
   siteUrl?: string;
   supabaseUrl?: string;
@@ -17,7 +18,8 @@ function bareLoopbackOrigin(value: string | undefined): boolean {
 }
 
 /** Exposure only. Participant authorization remains a fresh server decision. */
-export function coachingPreviewBuildExposure(input: PreviewBuildEnvironment): "preview" | "off" {
+export function coachingPreviewBuildExposure(input: PreviewBuildEnvironment): "production" | "preview" | "off" {
+  if (input.context === "production") return input.productionRequested === "true" ? "production" : "off";
   if (input.requested !== "true") return "off";
   if (input.context === "deploy-preview") return "preview";
   if (input.context) return "off";

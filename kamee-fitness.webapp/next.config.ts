@@ -19,6 +19,7 @@ const nextConfig: NextConfig = {
     NEXT_PUBLIC_COACHING_EXPOSURE: coachingPreviewBuildExposure({
       context: process.env.CONTEXT,
       requested: process.env.KAMEE_COACHING_PREVIEW,
+      productionRequested: process.env.KAMEE_COACHING_PRODUCTION,
       localQa: process.env.KAMEE_COACHING_LOCAL_QA,
       siteUrl: process.env.SITE_URL,
       supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL,
