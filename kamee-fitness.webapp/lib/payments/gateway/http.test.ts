@@ -6,6 +6,7 @@ const origin = "http://localhost:3000";
 const buyer = "aaaa1111-1111-4111-8111-111111111111";
 const otherBuyer = "bbbb2222-2222-4222-8222-222222222222";
 const orderId = "cccc3333-3333-4333-8333-333333333333";
+const checkoutSessionId = "cs_TestSession123";
 const checkout = {
   expectedBuyerId: buyer,
   listingId: "10000000-0000-4000-8000-000000000001",
@@ -129,6 +130,7 @@ describe("gateway HTTP boundary", () => {
     getActor.mockResolvedValue(otherBuyer);
     await expectStatus(await http.create(post()), 409);
     await expectStatus(await http.reconcile(post(JSON.stringify({ expectedBuyerId: buyer })), orderId), 409);
+    await expectStatus(await http.reconcile(post(JSON.stringify({ expectedBuyerId: buyer, checkoutSessionId })), orderId), 409);
     expect(service.createCheckout).not.toHaveBeenCalled();
     expect(service.reconcile).not.toHaveBeenCalled();
   });
@@ -181,11 +183,41 @@ describe("gateway HTTP boundary", () => {
     expect(service.reconcile).toHaveBeenCalledExactlyOnceWith(buyer, orderId);
   });
 
+  it("forwards a validated PayMongo checkout session to reconciliation", async () => {
+    const { service, http } = setup();
+    const response = await http.reconcile(post(JSON.stringify({ expectedBuyerId: buyer, checkoutSessionId })), orderId);
+    await expectStatus(response, 200);
+    expect(service.reconcile).toHaveBeenCalledExactlyOnceWith(buyer, orderId, checkoutSessionId);
+  });
+
+  it.each([
+    null,
+    "cs_",
+    "pay_TestSession123",
+    "cs_TestSession123/../payments",
+    "cs_TestSession123%2Fpayments",
+    "cs_TestSession123\n",
+    `cs_${"a".repeat(101)}`,
+  ])("rejects malformed recovery session %j before reconciliation", async (session) => {
+    const { checkRateLimit, service, http } = setup();
+    const request = post(JSON.stringify({ expectedBuyerId: buyer, checkoutSessionId: session }));
+    await expectStatus(await http.reconcile(request, orderId), 400);
+    expect(checkRateLimit).not.toHaveBeenCalled();
+    expect(service.reconcile).not.toHaveBeenCalled();
+  });
+
+  it("refuses client payment assertions alongside a recovery session", async () => {
+    const { service, http } = setup();
+    const request = post(JSON.stringify({ expectedBuyerId: buyer, checkoutSessionId, amountMinor: "5000", paid: true }));
+    await expectStatus(await http.reconcile(request, orderId), 400);
+    expect(service.reconcile).not.toHaveBeenCalled();
+  });
+
   it("applies rate limits to verified checkout and reconcile actions before service calls", async () => {
     const { checkRateLimit, service, http } = setup();
     checkRateLimit.mockReturnValue(false);
     await expectStatus(await http.create(post()), 429);
-    await expectStatus(await http.reconcile(post(JSON.stringify({ expectedBuyerId: buyer })), orderId), 429);
+    await expectStatus(await http.reconcile(post(JSON.stringify({ expectedBuyerId: buyer, checkoutSessionId })), orderId), 429);
     await expectStatus(await http.reconcile(post(JSON.stringify({ expectedBuyerId: buyer })), "invalid-order"), 404);
     expect(checkRateLimit.mock.calls).toEqual([[buyer, "checkout"], [buyer, "reconcile"]]);
     expect(service.createCheckout).not.toHaveBeenCalled();

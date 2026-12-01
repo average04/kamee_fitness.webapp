@@ -56,7 +56,7 @@ export async function getGatewayHttp() {
       createCheckout: (input) => getService().createCheckout(input),
       getOrder: (buyerId, orderId) => getService().getOrder(buyerId, orderId),
       getContent: (buyerId, orderId) => getService().getContent(buyerId, orderId),
-      reconcile: (buyerId, orderId) => getService().reconcile(buyerId, orderId),
+      reconcile: (buyerId, orderId, checkoutSessionId) => getService().reconcile(buyerId, orderId, checkoutSessionId),
       webhook: (raw, signature) => getService().webhook(raw, signature),
     },
   });

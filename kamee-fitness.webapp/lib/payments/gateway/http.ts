@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isUuid } from "@/lib/coaching/uuid";
 import type { GatewayConfig } from "./config";
+import { gatewaySessionId } from "./contracts";
 
 const uuid = z.string().length(36).refine(isUuid).transform((value) => value.toLowerCase());
 const buyerInput = z.object({ expectedBuyerId: uuid }).strict();
@@ -10,6 +11,7 @@ const checkoutInput = buyerInput.extend({
   expectedVersionId: uuid,
   expectedPriceRevisionId: uuid,
 });
+const reconcileInput = buyerInput.extend({ checkoutSessionId: gatewaySessionId.optional() });
 
 export type GatewayCheckoutInput = z.infer<typeof checkoutInput>;
 
@@ -23,7 +25,7 @@ type GatewayHttpDependencies = {
     createCheckout: (input: GatewayCheckoutInput) => Promise<unknown>;
     getOrder: (buyerId: string, orderId: string) => Promise<unknown | null>;
     getContent: (buyerId: string, orderId: string) => Promise<unknown | null>;
-    reconcile: (buyerId: string, orderId: string) => Promise<unknown | null>;
+    reconcile: (buyerId: string, orderId: string, checkoutSessionId?: string) => Promise<unknown | null>;
     webhook: (raw: string, signature: string) => Promise<unknown>;
   };
 };
@@ -174,11 +176,13 @@ export function createGatewayHttp({
     }),
     status: (request: Request, orderId: string) => read(request, orderId, "getOrder"),
     content: (request: Request, orderId: string) => read(request, orderId, "getContent"),
-    reconcile: (request: Request, orderId: string) => mutate(request, buyerInput, async (_input, buyerId) => {
+    reconcile: (request: Request, orderId: string) => mutate(request, reconcileInput, async ({ checkoutSessionId }, buyerId) => {
       const order = uuid.safeParse(orderId);
       if (!order.success) return failure(404);
       if (!(await checkRateLimit(buyerId, "reconcile"))) return failure(429);
-      const result = await service.reconcile(buyerId, order.data);
+      const result = checkoutSessionId === undefined
+        ? await service.reconcile(buyerId, order.data)
+        : await service.reconcile(buyerId, order.data, checkoutSessionId);
       return result === null ? failure(404) : json(result);
     }),
     webhook: (request: Request) => handle(request, async () => {

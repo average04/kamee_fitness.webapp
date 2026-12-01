@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { parseGatewayOrder, type GatewayFact, type GatewayOrder, type GatewayProvider } from './contracts';
+import { gatewaySessionId, parseGatewayOrder, type GatewayFact, type GatewayOrder, type GatewayProvider } from './contracts';
 
 export class GatewayError extends Error {
   constructor(public readonly status: number, public readonly code: string) { super(code); }
@@ -17,6 +17,15 @@ function ownerDto(order: GatewayOrder, time: number) {
     priceRevisionId: order.priceRevisionId, amountMinor: order.amountMinor, currency: order.currency,
     state: order.state, checkoutUrl: order.state === 'pending' && time < Date.parse(order.expiresAt) ? order.checkoutUrl : null,
     expiresAt: order.expiresAt };
+}
+
+type RecoveryAction = 'new_request' | 'retry_checkout' | 'inspect_or_wait' | 'reconcile_checkout' | 'operator_review';
+function recoveryAction(order: GatewayOrder, time: number): RecoveryAction {
+  if (order.state === 'expired') return 'new_request';
+  if (['paid', 'refunded', 'disputed', 'review'].includes(order.state)) return 'operator_review';
+  if (order.checkoutSessionId !== null) return 'reconcile_checkout';
+  return time < Date.parse(order.expiresAt) && time < Date.parse(order.createdAt) + 23 * 60 * 60 * 1000
+    ? 'retry_checkout' : 'inspect_or_wait';
 }
 
 /** Injectable orchestration; only runtime.ts supplies privileged credentials. */
@@ -48,15 +57,21 @@ export function createGatewayService({ rpc, provider, now = Date.now }: Dependen
       throw new GatewayError(503, 'provider_binding_mismatch');
     }
   }
-  async function apply(order: GatewayOrder, fact: GatewayFact) {
+  async function bindVerified(order: GatewayOrder, fact: GatewayFact) {
     verifyBinding(order, fact);
     if (order.checkoutSessionId === null) {
       const value = await call('bind_coaching_gateway_checkout', {
         p_order_id: order.orderId, p_session_id: fact.sessionId, p_checkout_url: fact.checkoutUrl,
       });
       const bound = orderValue(value);
-      if (bound.checkoutSessionId !== fact.sessionId) throw new GatewayError(503, 'provider_binding_mismatch');
+      verifyBinding(bound, fact);
+      if (bound.orderId !== order.orderId || bound.checkoutSessionId !== fact.sessionId) throw new GatewayError(503, 'provider_binding_mismatch');
+      return bound;
     }
+    return order;
+  }
+  async function apply(order: GatewayOrder, fact: GatewayFact) {
+    await bindVerified(order, fact);
     // Store normalized facts only. Provider URLs/raw payloads stay outside the financial event ledger.
     const normalized = {
       eventId: fact.eventId, eventType: fact.eventType, orderId: fact.orderId, buyerId: fact.buyerId,
@@ -72,6 +87,37 @@ export function createGatewayService({ rpc, provider, now = Date.now }: Dependen
     catch { throw new GatewayError(503, 'provider_verification_unavailable'); }
   }
   const digest = (input: string) => createHash('sha256').update(input, 'utf8').digest('hex');
+  async function recovery(order: GatewayOrder, action?: RecoveryAction) {
+    const current = await owned(order.buyerId, order.orderId);
+    return current === null ? null : { ...ownerDto(current, now()), checkoutUrl: null,
+      recoveryRequired: true, recoveryAction: action ?? recoveryAction(current, now()) };
+  }
+  async function reconcileUnbound(order: GatewayOrder) {
+    const result = await call('reconcile_coaching_gateway_reservation', { p_buyer_id: order.buyerId, p_order_id: order.orderId });
+    if (result === null) return null;
+    const checked = orderValue(result);
+    if (checked.buyerId !== order.buyerId || checked.orderId !== order.orderId) throw new GatewayError(503, 'invalid_gateway_state');
+    return recovery(checked);
+  }
+  async function reconcileBound(order: GatewayOrder, firstFact: GatewayFact) {
+    let fact = firstFact;
+    verifyBinding(order, fact);
+    if (fact.status === 'pending' && now() >= Date.parse(order.expiresAt)) {
+      // Expire may return 400 for paid/processing; an authoritative subsequent GET decides.
+      try { await provider.expireCheckout(order); } catch { /* unresolved until independently retrieved */ }
+      fact = await retrieve(order, 'reconcile', 'reconciliation');
+      verifyBinding(order, fact);
+    }
+    const observation = [fact.orderId, fact.sessionId, fact.paymentId, fact.status, fact.amountMinor,
+      fact.currency, fact.paidAt, fact.refundedMinor, fact.livemode];
+    fact = { ...fact, eventId: `reconcile:${fact.sessionId}:${digest(JSON.stringify(observation))}`, eventType: 'reconciliation' };
+    await apply(order, fact);
+    const current = await owned(order.buyerId, order.orderId);
+    if (current === null) return null;
+    return current.state === 'expired'
+      ? { ...ownerDto(current, now()), checkoutUrl: null, recoveryRequired: true, recoveryAction: 'new_request' as const }
+      : ownerDto(current, now());
+  }
 
   return {
     async createCheckout(input: CheckoutInput) {
@@ -82,10 +128,19 @@ export function createGatewayService({ rpc, provider, now = Date.now }: Dependen
       if (order.buyerId !== input.expectedBuyerId || order.listingId !== input.listingId) {
         throw new GatewayError(503, 'invalid_gateway_state');
       }
-      if (order.checkoutSessionId !== null) return ownerDto(order, now());
+      if (order.versionId !== input.expectedVersionId || order.priceRevisionId !== input.expectedPriceRevisionId) {
+        const current = await recovery(order, order.state === 'reserved' && order.checkoutSessionId === null ? 'inspect_or_wait' : undefined);
+        if (current === null) throw new GatewayError(403, 'checkout_owner_unavailable');
+        return current;
+      }
+      if (order.state === 'expired') return recovery(order, 'new_request');
+      if (order.checkoutSessionId !== null) {
+        if (order.state === 'pending' && now() >= Date.parse(order.expiresAt)) return recovery(order);
+        return ownerDto(order, now());
+      }
       if (order.state !== 'reserved' || now() >= Date.parse(order.expiresAt) ||
           now() >= Date.parse(order.createdAt) + 23 * 60 * 60 * 1000) {
-        throw new GatewayError(409, 'checkout_requires_reconciliation');
+        return reconcileUnbound(order);
       }
       await call('prepare_coaching_gateway_checkout', {
         p_order_id: order.orderId, p_request_sha256: provider.checkoutRequestHash(order),
@@ -108,24 +163,28 @@ export function createGatewayService({ rpc, provider, now = Date.now }: Dependen
       // SQL serializes live identity, erasure, grant expiry, restrictions and the exact pinned version.
       return call('get_coaching_gateway_content', { p_buyer_id: buyerId, p_order_id: orderId });
     },
-    async reconcile(buyerId: string, orderId: string) {
-      const order = await owned(buyerId, orderId);
-      if (order === null) return null;
-      if (order.checkoutSessionId === null) return ownerDto(order, now());
-      let fact = await retrieve(order, 'reconcile', 'reconciliation');
-      verifyBinding(order, fact);
-      if (fact.status === 'pending' && now() >= Date.parse(order.expiresAt)) {
-        // Expire may return 400 for paid/processing; an authoritative subsequent GET decides.
-        try { await provider.expireCheckout(order); } catch { /* unresolved until independently retrieved */ }
-        fact = await retrieve(order, 'reconcile', 'reconciliation');
-        verifyBinding(order, fact);
+    async reconcile(buyerId: string, orderId: string, checkoutSessionId?: string) {
+      if (checkoutSessionId !== undefined && (!gatewaySessionId.safeParse(checkoutSessionId).success || /\s/.test(checkoutSessionId))) {
+        throw new GatewayError(400, 'invalid_checkout_session');
       }
-      const observation = [fact.orderId, fact.sessionId, fact.paymentId, fact.status, fact.amountMinor,
-        fact.currency, fact.paidAt, fact.refundedMinor, fact.livemode];
-      fact = { ...fact, eventId: `reconcile:${fact.sessionId}:${digest(JSON.stringify(observation))}`, eventType: 'reconciliation' };
-      await apply(order, fact);
-      const current = await owned(buyerId, orderId);
-      return current === null ? null : ownerDto(current, now());
+      let order = await owned(buyerId, orderId);
+      if (order === null) return null;
+      if (checkoutSessionId !== undefined && order.checkoutSessionId !== null && checkoutSessionId !== order.checkoutSessionId) {
+        throw new GatewayError(409, 'checkout_binding_conflict');
+      }
+      if (order.checkoutSessionId === null) {
+        if (checkoutSessionId === undefined) return reconcileUnbound(order);
+        const candidate = { ...order, checkoutSessionId };
+        const fact = await retrieve(candidate, 'reconcile', 'reconciliation');
+        verifyBinding(candidate, fact);
+        // Commit the authoritative binding before any provider expiry mutation; a concurrent
+        // different session binding must conflict without mutating that other checkout.
+        order = await bindVerified(order, fact);
+        // Reuse the verified observation below; expiry always follows with a new provider GET.
+        return reconcileBound(order, fact);
+      }
+      const fact = await retrieve(order, 'reconcile', 'reconciliation');
+      return reconcileBound(order, fact);
     },
     async webhook(raw: string, signature: string) {
       let notice;
@@ -138,7 +197,9 @@ export function createGatewayService({ rpc, provider, now = Date.now }: Dependen
       if (recorded && typeof recorded === 'object' && 'state' in recorded && recorded.state === 'applied') {
         return { state: 'applied' };
       }
-      const supported = new Set(['checkout_session.payment.paid', 'payment.paid', 'payment.failed', 'payment.refunded', 'payment.refund.updated']);
+      // A failed attempt's pay_ ID may differ from the session's eventual paid child.
+      // Capture it durably without comparing those IDs or changing payment/access state.
+      const supported = new Set(['checkout_session.payment.paid', 'payment.paid', 'payment.refunded', 'payment.refund.updated']);
       if (!supported.has(notice.eventType)) {
         await call('record_coaching_gateway_notice', { ...noticeArgs, p_reason: 'unsupported_event' });
         return { state: 'review' };

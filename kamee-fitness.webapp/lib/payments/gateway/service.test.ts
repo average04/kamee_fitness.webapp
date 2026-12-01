@@ -78,15 +78,16 @@ describe('gateway orchestration', () => {
 
   it('never recreates an uncertain checkout near the provider idempotency deadline', async () => {
     const { provider, rpc } = setup();
+    rpc.mockResolvedValue({ data: { ...order, expiresAt: '2026-12-02T00:00:00.000Z' }, error: null });
     const service = createGatewayService({ rpc, provider, now: () => Date.parse(order.createdAt) + 23 * 60 * 60 * 1000 });
-    await expect(service.createCheckout(input)).rejects.toMatchObject({ status: 409 });
+    expect(await service.createCheckout(input)).toMatchObject({ orderId: order.orderId, checkoutUrl: null, recoveryRequired: true, recoveryAction: 'inspect_or_wait' });
     expect(provider.createCheckout).not.toHaveBeenCalled();
   });
 
   it('does not create a provider session after the reservation cutoff', async () => {
     const { provider, rpc } = setup();
     const service = createGatewayService({ rpc, provider, now: () => Date.parse(order.expiresAt) + 1 });
-    await expect(service.createCheckout(input)).rejects.toMatchObject({ status: 409 });
+    expect(await service.createCheckout(input)).toMatchObject({ orderId: order.orderId, checkoutUrl: null, recoveryRequired: true });
     expect(provider.createCheckout).not.toHaveBeenCalled();
   });
 
@@ -205,5 +206,126 @@ describe('gateway orchestration', () => {
     const facts = rpc.mock.calls.filter(([name]) => name === 'apply_coaching_gateway_fact').map(([, args]) => args.p_fact as typeof fact);
     expect(facts[0].eventId).toMatch(/^reconcile:cs_test1:[a-f0-9]{64}$/);
     expect(facts[0].eventId).toBe(facts[1].eventId);
+  });
+
+  it('returns the prior owner order for a changed offer without starting or linking a checkout', async () => {
+    const { service, provider } = setup(bound);
+    expect(await service.createCheckout({ ...input, expectedPriceRevisionId: '10000000-0000-4000-8000-000000000088' }))
+      .toMatchObject({ orderId: order.orderId, versionId: order.versionId, priceRevisionId: order.priceRevisionId,
+        checkoutUrl: null, recoveryRequired: true, recoveryAction: 'reconcile_checkout' });
+    expect(provider.createCheckout).not.toHaveBeenCalled();
+  });
+
+  it('returns a terminal unbound order for an original request rather than recreating its session', async () => {
+    const { service, rpc, provider } = setup();
+    rpc.mockResolvedValue({ data: { ...order, state: 'expired' }, error: null });
+    expect(await service.createCheckout(input)).toMatchObject({ orderId: order.orderId, state: 'expired',
+      checkoutUrl: null, recoveryAction: 'new_request' });
+    expect(provider.createCheckout).not.toHaveBeenCalled();
+  });
+
+  it('delegates unbound expiry to SQL and preserves an uncertain prepared order', async () => {
+    const { rpc, provider } = setup();
+    const service = createGatewayService({ rpc, provider, now: () => Date.parse(order.expiresAt) + 1 });
+    expect(await service.reconcile(order.buyerId, order.orderId)).toMatchObject({ orderId: order.orderId,
+      state: 'reserved', recoveryAction: 'inspect_or_wait' });
+    expect(rpc).toHaveBeenCalledWith('reconcile_coaching_gateway_reservation', { p_buyer_id: order.buyerId, p_order_id: order.orderId });
+    expect(provider.retrieveFact).not.toHaveBeenCalled();
+    expect(provider.createCheckout).not.toHaveBeenCalled();
+  });
+
+  it('returns new-request recovery only after SQL confirms never-attempted reservation expiry', async () => {
+    const { rpc, provider } = setup();
+    rpc.mockImplementation(async (name) => ({ data: name === 'get_coaching_gateway_order' && rpc.mock.calls.length === 1
+      ? order : { ...order, state: 'expired' }, error: null }));
+    const service = createGatewayService({ rpc, provider, now: () => Date.parse(order.expiresAt) + 1 });
+    expect(await service.reconcile(order.buyerId, order.orderId)).toMatchObject({ state: 'expired', recoveryAction: 'new_request' });
+    expect(provider.retrieveFact).not.toHaveBeenCalled();
+  });
+
+  it('verifies and atomically binds the recovered provider session before expiring it', async () => {
+    const { rpc, provider } = setup();
+    const service = createGatewayService({ rpc, provider, now: () => Date.parse(order.expiresAt) + 1 });
+    provider.retrieveFact.mockResolvedValueOnce({ ...fact, status: 'pending', paidAt: null, paymentId: null })
+      .mockResolvedValueOnce({ ...fact, status: 'expired', paidAt: null, paymentId: null });
+    provider.expireCheckout.mockImplementationOnce(async () => {
+      expect(rpc.mock.calls.some(([name]) => name === 'bind_coaching_gateway_checkout')).toBe(true);
+    });
+    expect(await service.reconcile(order.buyerId, order.orderId, session.sessionId)).toMatchObject({ state: 'expired', checkoutUrl: null });
+    expect(provider.retrieveFact).toHaveBeenCalledTimes(2);
+    expect(provider.createCheckout).not.toHaveBeenCalled();
+    expect(rpc.mock.calls.filter(([name]) => name === 'bind_coaching_gateway_checkout')).toHaveLength(1);
+  });
+
+  it('does not expire a candidate that conflicts with a concurrent durable binding', async () => {
+    const { rpc, provider } = setup();
+    rpc.mockImplementation(async (name) => name === 'bind_coaching_gateway_checkout'
+      ? { data: null, error: { code: 'PT409' } } : { data: order, error: null });
+    provider.retrieveFact.mockResolvedValue({ ...fact, status: 'pending', paidAt: null, paymentId: null });
+    const service = createGatewayService({ rpc, provider, now: () => Date.parse(order.expiresAt) + 1 });
+    await expect(service.reconcile(order.buyerId, order.orderId, session.sessionId)).rejects.toMatchObject({ status: 409 });
+    expect(provider.expireCheckout).not.toHaveBeenCalled();
+    expect(rpc.mock.calls.some(([name]) => name === 'apply_coaching_gateway_fact')).toBe(false);
+  });
+
+  it('rejects a wrong recovered session before binding, expiring, or applying payment', async () => {
+    const { service, rpc, provider } = setup();
+    provider.retrieveFact.mockResolvedValueOnce({ ...fact, amountMinor: '99900' });
+    await expect(service.reconcile(order.buyerId, order.orderId, session.sessionId)).rejects.toMatchObject({ status: 503 });
+    expect(provider.expireCheckout).not.toHaveBeenCalled();
+    expect(rpc.mock.calls.some(([name]) => name === 'bind_coaching_gateway_checkout')).toBe(false);
+  });
+
+  it('does not query or mutate another supplied session for an already bound order', async () => {
+    const { service, provider } = setup(bound);
+    await expect(service.reconcile(order.buyerId, order.orderId, 'cs_other')).rejects.toMatchObject({ status: 409 });
+    expect(provider.retrieveFact).not.toHaveBeenCalled();
+    expect(provider.expireCheckout).not.toHaveBeenCalled();
+  });
+
+  it('recovers a timed-out creation after cutoff without a second provider create request', async () => {
+    const { rpc, provider } = setup();
+    let time = Date.parse('2026-12-01T00:20:00Z');
+    const service = createGatewayService({ rpc, provider, now: () => time });
+    provider.createCheckout.mockRejectedValueOnce(new Error('creation response lost'));
+    await expect(service.createCheckout(input)).rejects.toMatchObject({ status: 503 });
+    time = Date.parse(order.expiresAt) + 1;
+    expect(await service.createCheckout(input)).toMatchObject({ orderId: order.orderId, recoveryAction: 'inspect_or_wait' });
+    provider.retrieveFact.mockResolvedValueOnce({ ...fact, status: 'pending', paidAt: null, paymentId: null })
+      .mockResolvedValueOnce({ ...fact, status: 'expired', paidAt: null, paymentId: null });
+    expect(await service.reconcile(order.buyerId, order.orderId, session.sessionId)).toMatchObject({ state: 'expired', recoveryAction: 'new_request' });
+    expect(provider.createCheckout).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a recovered legitimate paid purchase rather than expiring it', async () => {
+    const { service, provider, rpc } = setup();
+    expect(await service.reconcile(order.buyerId, order.orderId, session.sessionId)).toMatchObject({ state: 'paid', checkoutUrl: null });
+    expect(provider.expireCheckout).not.toHaveBeenCalled();
+    expect(provider.createCheckout).not.toHaveBeenCalled();
+    expect(rpc.mock.calls.some(([name]) => name === 'apply_coaching_gateway_fact')).toBe(true);
+  });
+
+  it.each([order.orderId, null])('durably quarantines a failed attempt without comparing its ID to a different paid attempt: %s', async (orderId) => {
+    const { service, rpc, provider } = setup(bound);
+    provider.verifyWebhook.mockReturnValueOnce({ eventId: 'evt_failed', eventType: 'payment.failed',
+      objectId: 'pay_failed', objectType: 'payment', orderId, paymentId: 'pay_failed' });
+    expect(await service.webhook('{}', 'sig')).toEqual({ state: 'review' });
+    expect(rpc.mock.calls.map(([name]) => name)).toEqual(['record_coaching_gateway_notice', 'record_coaching_gateway_notice']);
+    expect(rpc.mock.calls.at(-1)?.[1]).toMatchObject({ p_reason: 'unsupported_event' });
+    expect(provider.retrieveFact).not.toHaveBeenCalled();
+  });
+
+  it('does not tell an untouched stale-offer reservation to supply an impossible session', async () => {
+    const { service, provider } = setup();
+    expect(await service.createCheckout({ ...input, expectedVersionId: '10000000-0000-4000-8000-000000000088' }))
+      .toMatchObject({ orderId: order.orderId, recoveryRequired: true, recoveryAction: 'inspect_or_wait', checkoutUrl: null });
+    expect(provider.createCheckout).not.toHaveBeenCalled();
+  });
+
+  it('keeps a paid old offer in operator review instead of suggesting checkout reconciliation', async () => {
+    const { service, rpc } = setup(bound);
+    rpc.mockResolvedValue({ data: { ...bound, state: 'paid' }, error: null });
+    expect(await service.createCheckout({ ...input, expectedPriceRevisionId: '10000000-0000-4000-8000-000000000088' }))
+      .toMatchObject({ state: 'paid', recoveryAction: 'operator_review', checkoutUrl: null });
   });
 });
