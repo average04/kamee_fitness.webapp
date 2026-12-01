@@ -1,4 +1,5 @@
-import type { SupabaseClient } from "@supabase/supabase-js";
+import { PostgrestError, type SupabaseClient } from "@supabase/supabase-js";
+import { isUuid } from "@/lib/coaching/uuid";
 import type { PlanProgressInput } from "./plan";
 import type { SetWithExercise } from "./workoutDetail";
 import type { SetWithDate } from "./exerciseHistory";
@@ -319,9 +320,12 @@ export async function loadWorkoutDetail(
   supabase: SupabaseClient, userId: string, sessionId: string,
 ): Promise<WorkoutDetailData | null> {
   // Resolve the owner boundary before reading any child or feedback data.
-  const { data: session } = await supabase.from("workout_sessions")
+  const { data: session, error } = await supabase.from("workout_sessions")
     .select("id, started_at, ended_at, duration_seconds, avg_hr, max_hr, day_id, source, entry_mode, performed_date, timestamp_precision, submitted_at, title, status, timezone")
-    .eq("id", sessionId).eq("user_id", userId).maybeSingle().throwOnError();
+    .eq("id", sessionId).eq("user_id", userId).maybeSingle();
+  // Keep malformed bookmarks on the route's existing not-found path.
+  if (error?.code === "22P02" && !isUuid(sessionId)) return null;
+  if (error) throw new PostgrestError(error);
   if (!session) return null;
   const sess = session as WorkoutSessionRow;
   const data = await loadWorkoutData(supabase, userId);

@@ -177,6 +177,19 @@ describe("owner-bound mixed workout readers", () => {
     expect(detail?.names[p]).toBe("Archived private press");
     expect(await loadWorkoutDetail(sb, "owner", "other")).toBeNull();
   });
+
+  it("treats a malformed workout route ID as missing and still surfaces a failed valid lookup", async () => {
+    const sb = createClient("http://fixture.invalid", "fixture-key", {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: async () => new Response(JSON.stringify({
+        code: "22P02", message: "invalid input syntax for type uuid", details: null, hint: null,
+      }), { status: 400, headers: { "Content-Type": "application/json" } }) },
+    });
+
+    await expect(loadWorkoutDetail(sb, "owner", "malformed-workout-key")).resolves.toBeNull();
+    await expect(loadWorkoutDetail(sb, "owner", ex)).rejects.toMatchObject({ code: "22P02" });
+  });
+
   it("reads private history from owned snapshots without querying a matching catalog UUID", async () => {
     const { sb, requests } = fixture();
     const history = await loadExerciseHistory(sb, "owner", p);
