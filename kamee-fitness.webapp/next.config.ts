@@ -2,6 +2,7 @@ import type { NextConfig } from "next";
 import createMDX from "@next/mdx";
 import { configuredLocalLoginOrigin } from "./lib/auth/local-login-origin";
 import { coachingPreviewBuildExposure } from "./lib/coaching/conversation/preview-build";
+import { hostedGatewayBuildExposure } from "./lib/payments/gateway/hosted-build";
 
 // Supabase Storage host for the public exercise-demos bucket (next/image).
 const supabaseHost = (() => {
@@ -16,6 +17,12 @@ const nextConfig: NextConfig = {
   // Bake the same sanitized exposure value into server and browser bundles.
   // Never publish a service credential or trust a browser-supplied rollout tier.
   env: {
+    KAMEE_GATEWAY_HOSTED_BUILD: hostedGatewayBuildExposure({
+      netlify: process.env.NETLIFY,
+      context: process.env.CONTEXT,
+      siteId: process.env.SITE_ID,
+      supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL,
+    }),
     NEXT_PUBLIC_COACHING_EXPOSURE: coachingPreviewBuildExposure({
       context: process.env.CONTEXT,
       requested: process.env.KAMEE_COACHING_PREVIEW,

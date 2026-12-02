@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { isUuid } from "@/lib/coaching/uuid";
 import type { GatewayConfig } from "./config";
-import { gatewaySessionId } from "./contracts";
+import { gatewaySessionId, HOSTED_GATEWAY_MODE } from "./contracts";
 
 const uuid = z.string().length(36).refine(isUuid).transform((value) => value.toLowerCase());
 const buyerInput = z.object({ expectedBuyerId: uuid }).strict();
@@ -12,6 +12,15 @@ const checkoutInput = buyerInput.extend({
   expectedPriceRevisionId: uuid,
 });
 const reconcileInput = buyerInput.extend({ checkoutSessionId: gatewaySessionId.optional() });
+const offerOutput = z.object({
+  buyerId: uuid,
+  listingId: uuid,
+  versionId: uuid,
+  priceRevisionId: uuid,
+  title: z.string().trim().min(1).max(240),
+  amountMinor: z.string().regex(/^[1-9]\d{0,9}$/).refine((amount) => Number(amount) <= 2_147_483_647),
+  currency: z.literal("PHP"),
+});
 
 export type GatewayCheckoutInput = z.infer<typeof checkoutInput>;
 
@@ -22,6 +31,7 @@ type GatewayHttpDependencies = {
   getActor: () => Promise<string | null>;
   checkRateLimit?: (actorId: string, action: Mutation) => Promise<boolean> | boolean;
   service: {
+    getOffer?: (buyerId: string) => Promise<unknown | null>;
     createCheckout: (input: GatewayCheckoutInput) => Promise<unknown>;
     getOrder: (buyerId: string, orderId: string) => Promise<unknown | null>;
     getContent: (buyerId: string, orderId: string) => Promise<unknown | null>;
@@ -128,7 +138,8 @@ export function createGatewayHttp({
       const requestUrl = new URL(request.url);
       const host = request.headers.get("Host");
       // Next can synthesize the URL from its bound address. The original Host must also agree when present.
-      if (requestUrl.origin !== config.returnOrigin || (host !== null && host.toLowerCase() !== requestUrl.host)) {
+      if (requestUrl.origin !== config.returnOrigin || (config.mode === HOSTED_GATEWAY_MODE && host === null) ||
+          (host !== null && host.toLowerCase() !== requestUrl.host)) {
         return failure(404);
       }
       return await action(config);
@@ -158,18 +169,40 @@ export function createGatewayHttp({
   }
 
   function read(request: Request, orderId: string, lookup: "getOrder" | "getContent"): Promise<Response> {
-    return handle(request, async () => {
+    return handle(request, async (settings) => {
       if (request.method !== "GET" && request.method !== "HEAD") return failure(405, { Allow: "GET, HEAD" });
       const order = uuid.safeParse(orderId);
       if (!order.success) return failure(404);
       const buyer = uuid.safeParse(await getActor());
       if (!buyer.success) return failure(404);
+      // Hosted content verifies canonical provider state and can reconcile expiry.
+      // It shares the mutation budget; plain status and local reads stay read-only.
+      if (lookup === "getContent" && settings.mode === HOSTED_GATEWAY_MODE &&
+          !(await checkRateLimit(buyer.data, "reconcile"))) {
+        return failure(429, { "Retry-After": "60" });
+      }
       const result = await service[lookup](buyer.data, order.data);
       return result === null ? failure(404) : json(result);
     });
   }
 
   return {
+    offer: (request: Request) => handle(request, async () => {
+      if (request.method !== "GET" && request.method !== "HEAD") return failure(405, { Allow: "GET, HEAD" });
+      if (!service.getOffer) return failure(404);
+      const buyer = uuid.safeParse(await getActor());
+      if (!buyer.success) return failure(404);
+      let value: unknown;
+      try {
+        value = await service.getOffer(buyer.data);
+      } catch (error) {
+        if (error && typeof error === "object" && "status" in error && "code" in error &&
+            typeof error.code === "string" && (error.status === 401 || error.status === 403)) return failure(404);
+        throw error;
+      }
+      const result = offerOutput.safeParse(value);
+      return !result.success || result.data.buyerId !== buyer.data ? failure(404) : json(result.data);
+    }),
     create: (request: Request) => mutate(request, checkoutInput, async (input, buyerId) => {
       if (!(await checkRateLimit(buyerId, "checkout"))) return failure(429);
       return json(await service.createCheckout({ ...input, expectedBuyerId: buyerId }));

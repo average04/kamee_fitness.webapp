@@ -7,7 +7,9 @@ vi.mock("server-only", () => ({}));
 
 const key = "sk_test_fixture123";
 const signingSecret = "whsk_fixture";
-const returnOrigin = "https://sandbox.example.test";
+const returnOrigin = "http://localhost:3100";
+const hostedMode = "hosted-retained-test-v1" as const;
+const hostedOrigin = "https://kamee.fit";
 const now = Date.parse("2026-12-01T02:00:00Z");
 const paidAt = 1796090218;
 const checkoutUrl = "https://checkout.paymongo.com/cs_fixture#provider";
@@ -33,6 +35,16 @@ const metadata = {
   price_revision_id: "55555555-5555-4555-8555-555555555555",
 };
 const paidEvent = "checkout_session.payment.paid";
+const hostedOrder = {
+  ...order,
+  mode: hostedMode,
+  ownerId: "66666666-6666-4666-8666-666666666666",
+  providerBinding: "77777777-7777-4777-8777-777777777777",
+};
+const hostedProviderMetadata = {
+  order_id: "11111111-1111-4111-8111-111111111111",
+  binding_token: "77777777-7777-4777-8777-777777777777",
+};
 
 function payment(overrides: Record<string, unknown> = {}) {
   return {
@@ -73,6 +85,14 @@ function makeGateway(...responses: Response[]) {
   const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValue(new Error("unexpected fetch"));
   for (const response of responses) fetch.mockResolvedValueOnce(response);
   const gateway = createPayMongoGateway({ secretKey: key, webhookSecret: signingSecret, returnOrigin, fetch, now: () => now });
+  return { gateway, fetch };
+}
+
+function makeHostedGateway(...responses: Response[]) {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValue(new Error("unexpected fetch"));
+  for (const response of responses) fetch.mockResolvedValueOnce(response);
+  const gateway = createPayMongoGateway({ secretKey: key, webhookSecret: signingSecret,
+    returnOrigin: hostedOrigin, mode: hostedMode, fetch, now: () => now });
   return { gateway, fetch };
 }
 
@@ -128,7 +148,7 @@ describe("PayMongo sandbox checkout", () => {
       pass_on_fees: false,
     });
     for (const url of [attributes.success_url, attributes.cancel_url]) {
-      expect(new URL(url)).toMatchObject({ origin: "https://sandbox.example.test", pathname: `/api/coaching/gateway/orders/${order.orderId}` });
+      expect(new URL(url)).toMatchObject({ origin: returnOrigin, pathname: `/api/coaching/gateway/orders/${order.orderId}` });
       expect(new URL(url).search).toBe("");
       expect(url).not.toContain(order.buyerId);
     }
@@ -171,6 +191,108 @@ describe("PayMongo sandbox checkout", () => {
     const { gateway, fetch } = makeGateway(Response.json({ data: session({ reference_number: "other-order" }) }));
     await expect(gateway.expireCheckout(order)).rejects.toThrow();
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("PayMongo fixed-origin hosted Test Mode", () => {
+  it("recognizes a distinct hosted wire contract and rejects a partial or unknown mode", () => {
+    expect(parseGatewayOrder(hostedOrder)).toEqual(hostedOrder);
+    expect(parseGatewayOrder({ ...hostedOrder, ownerId: null })).toMatchObject({ ownerId: null });
+    for (const invalid of [
+      { ...hostedOrder, mode: "unknown-test" },
+      { ...hostedOrder, mode: undefined },
+      { ...hostedOrder, ownerId: undefined },
+      { ...hostedOrder, providerBinding: undefined },
+      { ...hostedOrder, providerBinding: "invalid-binding" },
+      { ...hostedOrder, providerBinding: hostedOrder.ownerId },
+      { ...hostedOrder, buyerId: hostedOrder.ownerId },
+    ]) expect(() => parseGatewayOrder(invalid)).toThrow();
+  });
+
+  it("requires explicit hosted mode paired with the canonical HTTPS origin", () => {
+    const options = { secretKey: key, webhookSecret: signingSecret };
+    expect(() => createPayMongoGateway({ ...options, returnOrigin: hostedOrigin, mode: hostedMode })).not.toThrow();
+    expect(() => createPayMongoGateway({ ...options, returnOrigin: hostedOrigin })).toThrow();
+    expect(() => createPayMongoGateway({ ...options, returnOrigin, mode: hostedMode })).toThrow();
+    for (const unexpected of ["http://kamee.fit", "https://kamee.fit:444", "https://kamee.fit.evil.test", "https://other.test", "https://kamee.fit/path"]) {
+      expect(() => createPayMongoGateway({ ...options, returnOrigin: unexpected, mode: hostedMode })).toThrow();
+    }
+  });
+
+  it("rejects cross-mode order operations before requesting PayMongo", async () => {
+    const local = makeGateway();
+    const hosted = makeHostedGateway();
+    await expect(local.gateway.retrieveFact(hostedOrder, "evt_fixture", paidEvent)).rejects.toThrow(/mode/i);
+    await expect(hosted.gateway.retrieveFact(order, "evt_fixture", paidEvent)).rejects.toThrow(/mode/i);
+    expect(() => hosted.gateway.checkoutRequestHash(order)).toThrow(/mode/i);
+    expect(local.fetch).not.toHaveBeenCalled();
+    expect(hosted.fetch).not.toHaveBeenCalled();
+  });
+
+  it("preserves exact hosted retry bytes without sending private identities", async () => {
+    const response = () => Response.json({ data: session({ metadata: hostedProviderMetadata }) });
+    const { gateway, fetch } = makeHostedGateway(response(), response(), response(), response());
+    const reserved = { ...hostedOrder, state: "reserved" as const, checkoutSessionId: null, checkoutUrl: null };
+    await expect(gateway.createCheckout(reserved)).resolves.toEqual({ sessionId: "cs_fixture", checkoutUrl });
+    await gateway.createCheckout(reserved);
+    const request = fetch.mock.calls[0][1];
+    const body = String(request?.body);
+    expect(fetch.mock.calls[2][1]?.body).toBe(body);
+    expect(new Headers(request?.headers).get("idempotency-key")).toBe(reserved.orderId);
+    expect(gateway.checkoutRequestHash(reserved)).toBe(createHash("sha256").update(body).digest("hex"));
+    expect(gateway.checkoutRequestHash({ ...reserved, ownerId: null })).toBe(gateway.checkoutRequestHash(reserved));
+    const { data: { attributes } } = JSON.parse(body);
+    expect(attributes.metadata).toEqual(hostedProviderMetadata);
+    expect(attributes.reference_number).toBe(reserved.orderId);
+    expect(attributes.line_items).toEqual([{ name: "Coaching plan (sandbox)", amount: 129900, quantity: 1, currency: "PHP" }]);
+    expect(attributes.payment_method_types).toEqual(["card", "gcash", "paymaya"]);
+    expect(attributes.success_url).toBe(`https://kamee.fit/me/coaching-checkout/${reserved.orderId}?result=success`);
+    expect(attributes.cancel_url).toBe(`https://kamee.fit/me/coaching-checkout/${reserved.orderId}?result=cancel`);
+    for (const identity of [reserved.ownerId, reserved.buyerId, reserved.listingId, reserved.versionId, reserved.priceRevisionId]) {
+      expect(body).not.toContain(identity);
+    }
+  });
+
+  it.each([
+    { metadata: { ...hostedProviderMetadata, binding_token: "88888888-8888-4888-8888-888888888888" } },
+    { metadata: { ...hostedProviderMetadata, order_id: order.buyerId } },
+    { reference_number: order.buyerId },
+    { line_items: [{ amount: 129901, currency: "PHP", quantity: 1 }] },
+    { line_items: [{ amount: 129900, currency: "USD", quantity: 1 }] },
+    { livemode: true },
+  ])("rejects mismatched hosted session facts before retrieving payment (%j)", async (invalid) => {
+    const { gateway, fetch } = makeHostedGateway(Response.json({ data: session({ metadata: hostedProviderMetadata, ...invalid }) }));
+    await expect(gateway.retrieveFact(hostedOrder, "evt_fixture", paidEvent)).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("derives private hosted fact identities from the frozen order after both authenticated reads", async () => {
+    const { gateway, fetch } = makeHostedGateway(
+      Response.json({ data: session({ metadata: hostedProviderMetadata }) }),
+      Response.json({ data: payment() }),
+    );
+    const fact = await gateway.retrieveFact(hostedOrder, "evt_fixture", paidEvent);
+    expect(fact).toMatchObject({ ...metadataAsFact(), amountMinor: "129900", status: "paid", livemode: false });
+    expect(fact).not.toHaveProperty("ownerId");
+    expect(fact).not.toHaveProperty("providerBinding");
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      "https://api.paymongo.com/v1/checkout_sessions/cs_fixture", "https://api.paymongo.com/v1/payments/pay_fixture",
+    ]);
+  });
+
+  it("accepts signed documented checkout envelopes with opaque hosted metadata", () => {
+    const { gateway } = makeHostedGateway();
+    const resource = { type: paidEvent, livemode: false, data: session({ metadata: hostedProviderMetadata }) };
+    for (const body of [
+      { data: { id: "evt_fixture", type: "event", attributes: resource } },
+      { event_type: "send.webhook", data: resource },
+    ]) {
+      const raw = JSON.stringify(body);
+      const notice = gateway.verifyWebhook(raw, sign(raw));
+      expect(notice).toMatchObject({ objectId: "cs_fixture", orderId: hostedOrder.orderId });
+      expect(notice).not.toHaveProperty("ownerId");
+      expect(notice).not.toHaveProperty("providerBinding");
+    }
   });
 });
 

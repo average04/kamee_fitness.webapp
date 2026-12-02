@@ -9,6 +9,9 @@
   # Must differ from `base` or the Next.js plugin errors out.
   publish = ".next"
 
+[functions]
+  directory = "../netlify/functions"
+
 [build.environment]
   # Next.js 16 requires Node 20+.
   NODE_VERSION = "20"

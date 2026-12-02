@@ -2,6 +2,7 @@ import "server-only";
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import { HOSTED_GATEWAY_MODE, HOSTED_GATEWAY_RETURN_ORIGIN } from "./hosted-build";
 import {
   gatewayCheckoutUrl,
   gatewayPaymentId,
@@ -104,6 +105,9 @@ function readProviderValue<Schema extends z.ZodTypeAny>(schema: Schema, input: u
 }
 
 function checkoutMetadata(order: GatewayOrder) {
+  if (order.mode === HOSTED_GATEWAY_MODE) {
+    return { order_id: order.orderId, binding_token: order.providerBinding };
+  }
   return {
     order_id: order.orderId,
     buyer_id: order.buyerId,
@@ -126,10 +130,11 @@ function succeededRefundTotal(refunds: z.infer<typeof refundDetails>[], paymentI
   return total;
 }
 
-function readReturnOrigin(origin: string) {
+function readReturnOrigin(origin: string, mode?: typeof HOSTED_GATEWAY_MODE) {
+  if (mode === HOSTED_GATEWAY_MODE && origin === HOSTED_GATEWAY_RETURN_ORIGIN) return origin;
   const url = new URL(origin);
-  const supportedProtocol = url.protocol === "https:" || (url.protocol === "http:" && loopbackHosts.has(url.hostname));
-  if (!supportedProtocol || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+  if (mode !== undefined || url.protocol !== "http:" || !loopbackHosts.has(url.hostname) ||
+    url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
     throw new Error("Invalid sandbox checkout return origin");
   }
   return url.origin;
@@ -185,6 +190,7 @@ export function createPayMongoGateway(options: {
   secretKey: string;
   webhookSecret: string;
   returnOrigin: string;
+  mode?: typeof HOSTED_GATEWAY_MODE;
   fetch?: typeof fetch;
   now?: () => number;
 }): GatewayProvider {
@@ -192,10 +198,17 @@ export function createPayMongoGateway(options: {
     !/^[\x21-\x7e]{1,256}$/.test(options.webhookSecret) || options.webhookSecret === options.secretKey) {
     throw new Error("Invalid PayMongo sandbox credentials");
   }
-  const origin = readReturnOrigin(options.returnOrigin);
+  const { mode } = options;
+  const origin = readReturnOrigin(options.returnOrigin, mode);
   const auth = `Basic ${Buffer.from(`${options.secretKey}:`).toString("base64")}`;
   const request = options.fetch ?? fetch;
   const now = options.now ?? Date.now;
+
+  function readOrder(input: GatewayOrder): GatewayOrder {
+    const order = parseGatewayOrder(input);
+    if (order.mode !== mode) throw new Error("PayMongo sandbox order mode does not match the provider");
+    return order;
+  }
 
   async function call(path: string, method: "GET" | "POST", body?: string, idempotencyKey?: string) {
     const headers = new Headers({ accept: "application/json", authorization: auth });
@@ -233,16 +246,17 @@ export function createPayMongoGateway(options: {
     return verifyBoundCheckout(await call(`/v1/checkout_sessions/${order.checkoutSessionId}`, "GET"), order);
   }
 
-  function creationBody(input: GatewayOrder) {
-    const order = parseGatewayOrder(input);
-    const returnUrl = new URL(`/api/coaching/gateway/orders/${order.orderId}`, origin);
+  function creationBody(order: GatewayOrder) {
+    const hosted = order.mode === HOSTED_GATEWAY_MODE;
+    const path = hosted ? `/me/coaching-checkout/${order.orderId}` : `/api/coaching/gateway/orders/${order.orderId}`;
+    const returnUrl = new URL(path, origin).href;
     return JSON.stringify({ data: { attributes: {
       line_items: [{ name: "Coaching plan (sandbox)", amount: Number(order.amountMinor), currency: "PHP", quantity: 1 }],
       payment_method_types: paymentMethods,
       reference_number: order.orderId,
       metadata: checkoutMetadata(order),
-      success_url: returnUrl.href,
-      cancel_url: returnUrl.href,
+      success_url: hosted ? `${returnUrl}?result=success` : returnUrl,
+      cancel_url: hosted ? `${returnUrl}?result=cancel` : returnUrl,
       send_email_receipt: false,
       pass_on_fees: false,
     } } });
@@ -250,10 +264,10 @@ export function createPayMongoGateway(options: {
 
   return {
     checkoutRequestHash(order) {
-      return createHash('sha256').update(creationBody(order), 'utf8').digest('hex');
+      return createHash('sha256').update(creationBody(readOrder(order)), 'utf8').digest('hex');
     },
     async createCheckout(input) {
-      const order = parseGatewayOrder(input);
+      const order = readOrder(input);
       if (order.checkoutSessionId !== null || order.checkoutUrl !== null) throw new Error("Sandbox order already has a checkout");
       const body = creationBody(order);
       const raw = await call("/v2/checkout_sessions", "POST", body, order.orderId);
@@ -267,7 +281,7 @@ export function createPayMongoGateway(options: {
       if (!reconciliationEvents.has(eventType)) {
         throw new PayMongoGatewayError("Unsupported PayMongo sandbox event", "unsupported-event");
       }
-      const order = parseGatewayOrder(input);
+      const order = readOrder(input);
       const session = await readBoundCheckout(order);
       const { status, payments, checkout_url } = session.attributes;
       const paid = payments.filter((payment) => payment.attributes.status === "paid");
@@ -327,7 +341,7 @@ export function createPayMongoGateway(options: {
     },
 
     async expireCheckout(input) {
-      const order = parseGatewayOrder(input);
+      const order = readOrder(input);
       const session = await readBoundCheckout(order);
       if (session.attributes.status === "expired") return;
       if (session.attributes.payments.some((payment) => payment.attributes.status !== "failed")) {
