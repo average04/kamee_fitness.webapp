@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { GatewayConfig } from "./config";
 import { createGatewayHttp } from "./http";
+import { HOSTED_GATEWAY_MODE } from "./hosted-build";
 
 const origin = "http://localhost:3000";
 const buyer = "aaaa1111-1111-4111-8111-111111111111";
@@ -22,12 +23,22 @@ const config: GatewayConfig = {
   webhookSecret: "fixture-webhook-secret",
   returnOrigin: origin,
 };
+const offer = {
+  buyerId: buyer,
+  listingId: checkout.listingId,
+  versionId: checkout.expectedVersionId,
+  priceRevisionId: checkout.expectedPriceRevisionId,
+  title: "Test coaching plan",
+  amountMinor: "20000",
+  currency: "PHP",
+};
 
 function setup() {
   const getConfig = vi.fn<() => GatewayConfig | null>(() => config);
   const getActor = vi.fn<() => Promise<string | null>>(async () => buyer);
   const checkRateLimit = vi.fn<(actorId: string, action: "checkout" | "reconcile") => boolean>(() => true);
   const service = {
+    getOffer: vi.fn<() => Promise<unknown | null>>(async () => offer),
     createCheckout: vi.fn(async () => ({ orderId, checkoutUrl: "https://checkout.paymongo.com/test" })),
     getOrder: vi.fn<() => Promise<{ orderId: string; state: string } | null>>(async () => ({ orderId, state: "open" })),
     getContent: vi.fn<() => Promise<{ title: string } | null>>(async () => ({ title: "Coaching plan" })),
@@ -51,12 +62,124 @@ function post(body: string = JSON.stringify(checkout), headers?: HeadersInit) {
   });
 }
 
+describe('hosted content reconciliation limits', () => {
+  function hosted() {
+    const test = setup();
+    test.getConfig.mockReturnValue({ ...config, mode: HOSTED_GATEWAY_MODE,
+      supabaseUrl: 'https://ywkqixaobbjxdncvnqav.supabase.co', returnOrigin: 'https://kamee.fit',
+      workerSecret: 'w'.repeat(32), redisUrl: undefined, redisToken: undefined });
+    return test;
+  }
+  it.each(['GET', 'HEAD'])('limits canonical provider reads through content %s', async method => {
+    const test = hosted();
+    test.checkRateLimit.mockReturnValue(false);
+    const result = await test.http.content(new Request(`https://kamee.fit/api/coaching/gateway/orders/${orderId}/content`,
+      { method, headers: { host: 'kamee.fit' } }), orderId);
+    expect(result.status).toBe(429);
+    expect(result.headers.get('retry-after')).toBe('60');
+    expect(test.checkRateLimit).toHaveBeenCalledWith(buyer, 'reconcile');
+    expect(test.service.getContent).not.toHaveBeenCalled();
+  });
+  it('refuses provider content work if the distributed limiter is unavailable', async () => {
+    const test = hosted();
+    test.checkRateLimit.mockImplementation(() => { throw { status: 503, code: 'limiter_unavailable' }; });
+    const result = await test.http.content(new Request(`https://kamee.fit/api/coaching/gateway/orders/${orderId}/content`,
+      { headers: { host: 'kamee.fit' } }), orderId);
+    expect(result.status).toBe(503);
+    expect(test.service.getContent).not.toHaveBeenCalled();
+  });
+  it('keeps pure owner status available while the mutation limiter is unavailable', async () => {
+    const test = hosted();
+    test.checkRateLimit.mockImplementation(() => { throw { status: 503, code: 'limiter_unavailable' }; });
+    const result = await test.http.status(new Request(`https://kamee.fit/api/coaching/gateway/orders/${orderId}`,
+      { headers: { host: 'kamee.fit' } }), orderId);
+    expect(result.status).toBe(200);
+    expect(test.checkRateLimit).not.toHaveBeenCalled();
+  });
+});
+
 async function expectStatus(response: Response, status: number) {
   expect(response.status).toBe(status);
   expect(response.headers.get("cache-control")).toBe("no-store");
 }
 
 describe("gateway HTTP boundary", () => {
+  it("requires an original canonical Host for hosted Test requests before Auth or service access", async () => {
+    const { getConfig, getActor, service, http } = setup();
+    getConfig.mockReturnValue({ ...config, mode: HOSTED_GATEWAY_MODE, returnOrigin: "https://kamee.fit",
+      workerSecret: "fixture-worker-secret", redisUrl: undefined, redisToken: undefined });
+    for (const host of [null, "alias.netlify.app", "kamee.fit:443"]) {
+      const headers = new Headers({ "x-forwarded-host": "kamee.fit", origin: "https://kamee.fit", "content-type": "application/json", "paymongo-signature": "fixture" });
+      if (host !== null) headers.set("host", host);
+      const request = new Request("https://kamee.fit/api/coaching/gateway", { headers });
+      const mutate = () => new Request(request.url, { method: "POST", headers, body: JSON.stringify(checkout) });
+      const responses = await Promise.all([http.offer(request), http.status(request, orderId), http.content(request, orderId),
+        http.create(mutate()), http.reconcile(mutate(), orderId), http.webhook(mutate())]);
+      for (const response of responses) await expectStatus(response, 404);
+    }
+    expect(getActor).not.toHaveBeenCalled();
+    for (const method of Object.values(service)) expect(method).not.toHaveBeenCalled();
+    await expectStatus(await http.offer(new Request("https://kamee.fit/api/coaching/gateway/offer", { headers: { host: "kamee.fit" } })), 200);
+  });
+
+  it("returns only the authenticated buyer's validated offer without caching", async () => {
+    const { service, http } = setup();
+    service.getOffer.mockResolvedValueOnce({ ...offer, privateAdmission: "never expose" });
+    const response = await http.offer(new Request(`${origin}?buyer=${otherBuyer}`));
+    await expectStatus(response, 200);
+    expect(await response.json()).toEqual(offer);
+    expect(service.getOffer).toHaveBeenCalledExactlyOnceWith(buyer);
+  });
+
+  it("hides anonymous, revoked, foreign, unavailable and malformed offers identically", async () => {
+    const { getActor, service, http } = setup();
+    getActor.mockResolvedValueOnce(null);
+    const anonymous = await http.offer(new Request(origin));
+    expect(service.getOffer).not.toHaveBeenCalled();
+    const responses = [anonymous];
+    for (const value of [null, { ...offer, buyerId: otherBuyer }, { ...offer, amountMinor: "0" }, { ...offer, currency: "USD" }]) {
+      service.getOffer.mockResolvedValueOnce(value);
+      responses.push(await http.offer(new Request(origin)));
+    }
+    for (const response of responses) {
+      await expectStatus(response, 404);
+      expect(await response.json()).toEqual({ error: "Not found." });
+    }
+  });
+
+  it("keeps local configurations without an offer lookup unavailable", async () => {
+    const { getConfig, getActor, service } = setup();
+    const { getOffer: unused, ...localService } = service;
+    void unused;
+    const http = createGatewayHttp({ getConfig, getActor, service: localService });
+    await expectStatus(await http.offer(new Request(origin)), 404);
+    expect(getActor).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403])("hides service session/admission denial %s behind the same offer 404", async status => {
+    const { service, http } = setup();
+    service.getOffer.mockRejectedValueOnce({ status, code: "private_session_or_admission", message: "private denial" });
+    const result = await http.offer(new Request(origin));
+    await expectStatus(result, 404);
+    expect(await result.json()).toEqual({ error: "Not found." });
+  });
+
+  it("keeps offer outages retryable without disclosing upstream details", async () => {
+    const { service, http } = setup();
+    service.getOffer.mockRejectedValueOnce(new Error("private outage"));
+    const result = await http.offer(new Request(origin));
+    await expectStatus(result, 503);
+    expect(await result.json()).toEqual({ error: "Coaching gateway unavailable." });
+  });
+
+  it("only accepts GET or HEAD for an offer", async () => {
+    const { getActor, http } = setup();
+    const response = await http.offer(post());
+    await expectStatus(response, 405);
+    expect(response.headers.get("allow")).toBe("GET, HEAD");
+    expect(getActor).not.toHaveBeenCalled();
+  });
+
   it("checks the flag before accessing cookies, bodies or service methods on every endpoint", async () => {
     const { getConfig, getActor, checkRateLimit, service, http } = setup();
     getConfig.mockReturnValue(null);
@@ -65,6 +188,7 @@ describe("gateway HTTP boundary", () => {
     const webhookRequest = post("{}", { "paymongo-signature": "fixture" });
     const responses = await Promise.all([
       http.create(checkoutRequest),
+      http.offer(new Request(origin)),
       http.status(new Request(origin), orderId),
       http.content(new Request(origin), orderId),
       http.reconcile(reconcileRequest, orderId),
@@ -102,6 +226,7 @@ describe("gateway HTTP boundary", () => {
     const readRequest = new Request(url, { headers });
     const responses = await Promise.all([
       http.create(checkoutRequest),
+      http.offer(readRequest),
       http.status(readRequest, orderId),
       http.content(readRequest, orderId),
       http.reconcile(reconcileRequest, orderId),

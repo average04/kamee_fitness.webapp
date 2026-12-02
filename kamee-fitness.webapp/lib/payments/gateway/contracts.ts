@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { HOSTED_GATEWAY_MODE } from "./hosted-build";
+
+export { HOSTED_GATEWAY_MODE } from "./hosted-build";
 
 export const gatewaySessionId = z.string().regex(/^cs_[A-Za-z0-9]{1,100}$/);
 export const gatewayPaymentId = z.string().regex(/^pay_[A-Za-z0-9]{1,100}$/);
@@ -13,7 +16,7 @@ export const gatewayCheckoutUrl = z.string().max(2048).refine((value) => {
   }
 });
 
-const gatewayOrder = z.object({
+const orderFields = z.object({
   orderId: z.string().uuid(),
   buyerId: z.string().uuid(),
   listingId: z.string().uuid(),
@@ -26,9 +29,26 @@ const gatewayOrder = z.object({
   checkoutUrl: gatewayCheckoutUrl.nullable(),
   createdAt: z.string().datetime({ offset: true }),
   expiresAt: z.string().datetime({ offset: true }),
-}).refine((order) => Date.parse(order.createdAt) < Date.parse(order.expiresAt));
+});
+
+const localOrder = orderFields.extend({
+  mode: z.never().optional(),
+  ownerId: z.never().optional(),
+  providerBinding: z.never().optional(),
+});
+
+const hostedOrder = orderFields.extend({
+  mode: z.literal(HOSTED_GATEWAY_MODE),
+  ownerId: z.string().uuid().nullable(),
+  providerBinding: z.string().regex(/^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/),
+}).refine(({ ownerId, buyerId, orderId, providerBinding }) =>
+  ownerId !== buyerId && providerBinding !== orderId && providerBinding !== ownerId && providerBinding !== buyerId);
+
+const gatewayOrder = z.union([localOrder, hostedOrder])
+  .refine((order) => Date.parse(order.createdAt) < Date.parse(order.expiresAt));
 
 export type GatewayOrder = z.infer<typeof gatewayOrder>;
+export type HostedGatewayOrder = z.infer<typeof hostedOrder>;
 
 export function parseGatewayOrder(input: unknown): GatewayOrder {
   const result = gatewayOrder.safeParse(input);
