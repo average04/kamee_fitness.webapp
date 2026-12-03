@@ -5,6 +5,7 @@ vi.mock("server-only",()=>({}));
 vi.mock("@/lib/coaching/auth",()=>({requireCoach:m.auth,getCoachSession:vi.fn()}));
 vi.mock("@/lib/supabase/server",()=>({createServerSupabase:m.db}));
 import { loadCoachPlanList, readCoachPricing } from "./pricing-query";
+import { coachPricingBadge } from "./coach-pricing";
 const row = (id:string,listing_id:string,version_no:number) => ({id,listing_id,version_no,title:"Coach plan",version_state:"approved",discipline:"strength",weeks_count:4});
 beforeEach(()=>{
   vi.clearAllMocks(); m.auth.mockResolvedValue({user:{id:"owner"},status:"approved"});
@@ -23,7 +24,7 @@ describe("coach plan pricing reads",()=>{
     expect(m.planEq).toHaveBeenCalledWith("author_id","owner");expect(m.planEq).toHaveBeenCalledWith("kind","coach");
     expect(m.requestEq).toHaveBeenCalledWith("coach_id","owner");
     expect(result.plans.map(p=>p.id)).toEqual(["latest"]);
-    expect(m.rpc).toHaveBeenCalledTimes(1);expect(m.rpc).toHaveBeenCalledWith("get_my_coaching_pricing_summaries",{p_listing_ids:[coachListingId]});
+    expect(m.rpc).toHaveBeenCalledTimes(1);expect(m.rpc).toHaveBeenCalledWith("get_my_coaching_web_pricing_summaries",{p_listing_ids:[coachListingId]});
   });
   it("caps each owner summary batch at 100, without a workspace RPC per card",async()=>{
     m.planOrder.mockResolvedValue({data:Array.from({length:101},(_,i)=>row(`v${i}`,`10000000-0000-0000-0000-${String(i+1).padStart(12,"0")}`,1)),error:null});
@@ -45,5 +46,20 @@ describe("coach plan pricing reads",()=>{
     expect((await readCoachPricing(db,"30000000-0000-0000-0000-000000000001")).error?.code).toBe("unavailable");
     m.rpc.mockImplementation(async(name:string)=>({data:name==="get_coaching_seller_terms"?{terms:{...publishedCoachTerms,contentHash:"b".repeat(64)}}:coachPricingFixture(),error:null}));
     expect((await readCoachPricing(db,coachListingId)).data).toMatchObject({terms:null,termsError:true});
+  });
+  it("reads the custom-capable web workspace through the cookie-bound client",async()=>{
+    m.rpc.mockImplementation(async(name:string)=>({data:name==="get_coaching_seller_terms"?{terms:publishedCoachTerms}:coachPricingFixture(),error:null}));
+    expect((await readCoachPricing(await m.db(),coachListingId)).data?.workspace.listingId).toBe(coachListingId);
+    expect(m.rpc).toHaveBeenCalledWith("get_coaching_web_pricing_workspace",{p_listing_id:coachListingId});
+  });
+  it("shows the batched web price rather than an older native request on plan cards",async()=>{
+    m.rpc.mockImplementation(async(name:string)=>({data:{items:[{
+      listingId:coachListingId,revision:"1",requested:{id:coachListingId,optionId:coachPricingFixture().options[0].id,
+        referenceMoney:{currency:"PHP",exponent:2,minor:name==="get_my_coaching_web_pricing_summaries"?"49999":"20000"},
+        acceptedTermsVersion:publishedCoachTerms.version,requestedAt:"2026-12-03T00:00:00Z"},platforms:coachPricingFixture().platforms,
+    }]},error:null}));
+    const result=await loadCoachPlanList();
+    expect(result.summaries[0]?.requested?.referenceMoney.minor).toBe("49999");
+    expect(coachPricingBadge(result.summaries[0])).toBe("Web price PHP 499.99");
   });
 });
