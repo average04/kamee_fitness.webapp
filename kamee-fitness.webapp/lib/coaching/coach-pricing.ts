@@ -36,22 +36,18 @@ export function formatReferenceMoney(money: Money): string {
 }
 export function coachPricingBadge(summary: PricingSummary | undefined): string {
   if (!summary) return "Pricing unavailable";
-  const current = summary.platforms.filter(row => row.environment === "PRODUCTION" && row.effective && row.matchesCurrentVersion && (row.state === "active" || row.state === "change_pending"));
-  if (!summary.requested) return current.length ? `Current reference ${formatReferenceMoney(current[0].effective!.referenceMoney)}` : "Price not set";
-  const requested = formatReferenceMoney(summary.requested.referenceMoney);
-  if (current.length === 2 && current.every(row=>row.effective?.id === summary.requested?.id)) return `Reference ${requested}`;
-  return `Setup pending · Requested ${requested}`;
+  return summary.requested ? `Web price ${formatReferenceMoney(summary.requested.referenceMoney)}` : "Price not set";
 }
 const messages: Record<PricingErrorCode, string> = {
   unauthorized: "Your session expired or an approved coach account is required. Sign in again; your content edits are preserved.",
   terms_unavailable: "Commercial terms are not available yet. Pricing is being prepared.",
   terms_outdated: "Review and explicitly accept the current commercial terms before saving a price.",
-  option_disabled: "This reference price is not available yet. Pricing is being prepared.",
+  option_disabled: "Web pricing is not available for this listing yet.",
   retired: "Pricing cannot be changed for a retired listing.",
-  conflict: "Pricing changed since you opened it. Your selection is preserved. Review it against the refreshed values before saving again.",
+  conflict: "Pricing changed since you opened it. Your amount is preserved. Review it against the refreshed values before saving again.",
   operator_permission_required: "This change needs an operator. Please contact Kamee support.",
   registry_not_ready: "Store setup is still being prepared. Please try again later.",
-  invalid_input: "Check your price selection or commercial terms acceptance and try again.",
+  invalid_input: "Check the price or commercial terms acceptance and try again.",
   unavailable: "Pricing could not be loaded or updated. Please retry. Your content edits are preserved.",
 };
 export function coachPricingError(code: PricingErrorCode): CoachPricingError { return {code,message:messages[code]}; }

@@ -10,7 +10,7 @@ type CoachDb = Awaited<ReturnType<typeof createServerSupabase>>;
 export async function readCoachPricing(db: CoachDb, listingId: string): Promise<CoachPricingResult> {
   try {
     const [workspace, terms] = await Promise.all([
-      db.rpc("get_coaching_pricing_workspace", {p_listing_id:listingId}),
+      db.rpc("get_coaching_web_pricing_workspace", {p_listing_id:listingId}),
       db.rpc("get_coaching_seller_terms"),
     ]);
     if (workspace.error) return {error:mapCoachPricingError(workspace.error)};
@@ -48,7 +48,7 @@ export async function loadCoachPlanList() {
   for (let start = 0; start < grouped.length; start += 100) {
     const ids = grouped.slice(start,start + 100).map(p=>p.listingId);
     try {
-      const result = await db.rpc("get_my_coaching_pricing_summaries",{p_listing_ids:ids});
+      const result = await db.rpc("get_my_coaching_web_pricing_summaries",{p_listing_ids:ids});
       if (result.error) { pricingError = true; continue; }
       const parsed = parsePricingSummaries(result.data);
       if (parsed.items.some(item=>!ids.includes(item.listingId)) || parsed.items.length !== ids.length) {pricingError = true; continue;}

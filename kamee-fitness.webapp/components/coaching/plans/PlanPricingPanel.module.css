@@ -22,9 +22,13 @@
 .overview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; padding: 1rem 0; border-bottom: 1px solid var(--color-ink-600); }
 .priceForm { display: grid; gap: .65rem; margin: 1.5rem 0; max-width: 40rem; }
 .priceForm label { font-weight: 600; }
-.priceForm select { width: 100%; min-width: 0; max-width: 100%; min-height: 3rem; border: 1px solid var(--color-ink-500); border-radius: .65rem; background: var(--color-ink-950); color: var(--color-mist); padding: .65rem; font: inherit; }
-.priceForm select:disabled { color: var(--color-ink-300); }
-.priceForm select option:disabled { color: var(--color-ink-400); }
+.priceInput { display: flex; align-items: center; gap: .5rem; min-width: 0; min-height: 3rem; border: 1px solid var(--color-ink-500); border-radius: .65rem; background: var(--color-ink-950); padding-left: .8rem; }
+.priceInput > span { color: var(--color-ink-300); }
+.priceInput input { width: 100%; min-width: 0; max-width: 100%; min-height: 3rem; border: 0; border-radius: .65rem; background: transparent; color: var(--color-mist); padding: .65rem; font: inherit; }
+.priceInput:focus-within { outline: 2px solid var(--color-leaf-300); outline-offset: 3px; }
+.priceInput input:focus-visible { outline: none; }
+.priceInput input:disabled { color: var(--color-ink-300); }
+.fieldError { color: var(--color-ember-400); }
 .priceForm button { justify-self: start; }
 .stores { display: grid; grid-template-columns: minmax(0,1fr); gap: 1rem; margin: 1rem 0; }
 .store { min-width: 0; padding: 1rem; border: 1px solid var(--color-ink-600); border-radius: .75rem; background: var(--color-ink-950); }

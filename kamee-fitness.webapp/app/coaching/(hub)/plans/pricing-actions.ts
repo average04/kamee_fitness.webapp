@@ -1,10 +1,12 @@
 "use server";
 
+import { revalidatePath } from "next/cache";
 import { getCoachSession } from "@/lib/coaching/auth";
 import { createServerSupabase } from "@/lib/supabase/server";
-import { parseAcceptSellerTermsInput, parseListingPricing, parseSellerAcceptance, parseSetListingPriceInput } from "@/lib/coaching/commerce";
+import { parseAcceptSellerTermsInput, parseListingPricing, parseSellerAcceptance } from "@/lib/coaching/commerce";
 import { coachPricingError, hasCurrentSellerAcceptance, mapCoachPricingError, publishedTermsMatch, validListingId, type CoachPricingResult } from "@/lib/coaching/coach-pricing";
 import { readCoachPricing } from "@/lib/coaching/pricing-query";
+import { parseWebPriceInput } from "@/lib/coaching/web-pricing";
 
 async function coachDb() {
   const session = await getCoachSession();
@@ -21,7 +23,7 @@ export async function saveCoachPrice(input: unknown): Promise<CoachPricingResult
   const db = await coachDb();
   if (!db) return {error:coachPricingError("unauthorized")};
   let value;
-  try { value = parseSetListingPriceInput(input); } catch { return {error:coachPricingError("invalid_input")}; }
+  try { value = parseWebPriceInput(input); } catch { return {error:coachPricingError("invalid_input")}; }
   const current = await readCoachPricing(db,value.listingId);
   if (!current.data) return current;
   const {workspace} = current.data;
@@ -30,13 +32,14 @@ export async function saveCoachPrice(input: unknown): Promise<CoachPricingResult
   if (!workspace.terms || !current.data.terms || current.data.termsError) return fail("terms_unavailable");
   if (!hasCurrentSellerAcceptance(workspace)) return fail("terms_outdated");
   if (workspace.pricing.revision !== value.expectedRevision) return fail("conflict");
-  const option = workspace.options.find(o=>o.id === value.optionId);
-  if (!option?.enabled || !workspace.canRequestPrice) return fail("option_disabled");
+  if (!workspace.canRequestPrice) return fail("option_disabled");
   try {
-    const result = await db.rpc("set_coaching_listing_price",{p_listing_id:value.listingId,p_option_id:value.optionId,p_expected_revision:value.expectedRevision});
+    const result = await db.rpc("set_coaching_web_price",{p_listing_id:value.listingId,p_amount_minor:value.amountMinor,p_expected_revision:value.expectedRevision});
     if (result.error) return {...await readCoachPricing(db,value.listingId),error:mapCoachPricingError(result.error)};
     const pricing = parseListingPricing(result.data);
-    if (pricing.listingId !== value.listingId) return fail("unavailable");
+    if (pricing.listingId !== value.listingId || pricing.requested?.referenceMoney.minor !== value.amountMinor
+      || pricing.requested.acceptedTermsVersion !== current.data.terms.version) return fail("unavailable");
+    revalidatePath("/coaching/plans");
     return {...await readCoachPricing(db,value.listingId),mutationApplied:true};
   } catch { return fail("unavailable"); }
 }

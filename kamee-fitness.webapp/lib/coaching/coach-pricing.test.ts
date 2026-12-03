@@ -8,10 +8,11 @@ import { coachPricingBadge, coachPricingError, formatReferenceMoney, parsePublis
 const actions:CoachPricingActions = {save:async()=>({}),accept:async()=>({}),refresh:async()=>({})};
 const html = (workspace=coachPricingFixture(),terms:typeof publishedCoachTerms|null=publishedCoachTerms) => renderToStaticMarkup(createElement(PlanPricingPanel,{listingId:coachListingId,initial:{data:{workspace,terms,termsError:false}},actions}));
 describe("coach pricing rendering",()=>{
-  it("keeps all 45 supported options visible and disabled while pricing is prepared",()=>{
-    const output=html(); expect((output.match(/<option /g)||[]).length).toBe(46);
-    expect(output).toContain("Pricing is being prepared");expect(output).toMatch(/<button[^>]*disabled=""[^>]*>Save price<\/button>/);
-    expect(output).toContain("PHP 20,000");expect(output).toContain("Reference price (PHP)");expect(output).not.toMatch(/>Free</);
+  it("renders a bounded custom PHP field instead of the fixed catalogue select",()=>{
+    const output=html();expect(output).not.toContain("<select");
+    expect(output).toContain("Web checkout price (PHP)");expect(output).toContain('inputMode="decimal"');
+    expect(output).toContain("PHP 1.00");expect(output).toContain("PHP 100,000.00");
+    expect(output).toMatch(/<button[^>]*disabled=""[^>]*>Save price<\/button>/);expect(output).not.toMatch(/>Free</);
   });
   it("enables the independent save path for a local enabled and accepted fixture",()=>{
     const workspace=coachPricingFixture(true); workspace.acceptance={version:publishedCoachTerms.version,contentHash:publishedCoachTerms.contentHash,acceptedAt:"2026-10-27T00:00:00Z"}; workspace.canRequestPrice=true;
@@ -20,14 +21,14 @@ describe("coach pricing rendering",()=>{
     expect(output).not.toMatch(/<button[^>]*disabled=""[^>]*>Save price<\/button>/);
     expect(output).toContain("Commercial terms accepted");
   });
-  it("shows a retained disabled option while keeping Save unavailable",()=>{
+  it("does not let a disabled native option block the current web price",()=>{
     const workspace=coachPricingFixture(true);
     workspace.acceptance={version:publishedCoachTerms.version,contentHash:publishedCoachTerms.contentHash,acceptedAt:"2026-10-27T00:00:00Z"};workspace.canRequestPrice=true;
     workspace.options[4].enabled=false;
     workspace.pricing.requested={id:coachListingId,optionId:workspace.options[4].id,referenceMoney:workspace.options[4].referenceMoney,acceptedTermsVersion:publishedCoachTerms.version,requestedAt:"2026-10-27T00:00:00Z"};
     const output=html(workspace);
-    expect(output).toMatch(/<option[^>]*disabled=""[^>]*selected=""[^>]*>PHP 600 · Unavailable<\/option>/);
-    expect(output).toMatch(/<button[^>]*disabled=""[^>]*>Save price<\/button>/);
+    expect(output).toContain('value="600.00"');
+    expect(output).not.toMatch(/<button[^>]*disabled=""[^>]*>Save price<\/button>/);
   });
   it("shows current effective price/version beside a different requested price and setup failure",()=>{
     const workspace=coachPricingFixture();
@@ -35,9 +36,9 @@ describe("coach pricing rendering",()=>{
     workspace.pricing.requested={...request,id:workspace.options[2].id,referenceMoney:workspace.options[2].referenceMoney};
     workspace.requestedOptionCurrent=true;
     workspace.platforms[0]={...workspace.platforms[0],state:"active",effective:request,effectiveVersionId:coachListingId,effectiveVersionNo:1,setupOutcome:"failed",matchesCurrentVersion:false};
-    const output=html(workspace);expect(output).toContain("Requested reference price");expect(output).toContain("PHP 400");expect(output).toContain("PHP 200");
+    const output=html(workspace);expect(output).toContain("Saved web price");expect(output).toContain("PHP 400");expect(output).toContain("PHP 200");
     expect(output).toContain("Content version 1");expect(output).toContain("New-price setup failed");expect(output).toContain("matching verified offer");
-    expect(output).toContain("Apple · Production");expect(output).toContain("Google · Production");expect(output).toContain("Sandbox test details");expect(output).toContain("Purchases are currently off");
+    expect(output).toContain("Apple · Production");expect(output).toContain("Google · Production");expect(output).toContain("Sandbox test details");expect(output).toContain("App-store offer details");expect(output).toContain("Saving a web price does not enable public sales");
   });
   it("keeps missing terms distinct from unavailable pricing and provides a pricing-only retry",()=>{
     const output=html(coachPricingFixture(),null);expect(output).toContain("Commercial terms are not available yet");
@@ -55,5 +56,9 @@ describe("coach pricing rendering",()=>{
     expect(formatReferenceMoney({currency:"PHP",exponent:2,minor:"9223372036854775807"})).toBe("PHP 92,233,720,368,547,758.07");
     const workspace=coachPricingFixture();expect(coachPricingBadge({listingId:coachListingId,revision:"0",requested:null,platforms:workspace.platforms})).toBe("Price not set");
     expect(coachPricingBadge(undefined)).toBe("Pricing unavailable");
+  });
+  it("labels a custom web price without waiting for a native store offer",()=>{
+    const workspace=coachPricingFixture();
+    expect(coachPricingBadge({listingId:coachListingId,revision:"1",requested:{id:coachListingId,optionId:workspace.options[0].id,referenceMoney:{currency:"PHP",exponent:2,minor:"49999"},acceptedTermsVersion:publishedCoachTerms.version,requestedAt:"2026-12-03T00:00:00Z"},platforms:workspace.platforms})).toBe("Web price PHP 499.99");
   });
 });
