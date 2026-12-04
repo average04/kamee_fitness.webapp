@@ -10,16 +10,16 @@ const html = (workspace=coachPricingFixture(),terms:typeof publishedCoachTerms|n
 describe("coach pricing rendering",()=>{
   it("renders a bounded custom PHP field instead of the fixed catalogue select",()=>{
     const output=html();expect(output).not.toContain("<select");
-    expect(output).toContain("Web checkout price (PHP)");expect(output).toContain('inputMode="decimal"');
-    expect(output).toContain("PHP 1.00");expect(output).toContain("PHP 100,000.00");
-    expect(output).toMatch(/<button[^>]*disabled=""[^>]*>Save price<\/button>/);expect(output).not.toMatch(/>Free</);
+    expect(output).toContain("Plan price (PHP)");expect(output).toContain('inputMode="decimal"');
+    expect(output).toContain("PHP 1–100,000");expect(output).toContain("Up to two decimal places");
+    expect(output).toMatch(/<button[^>]*disabled=""[^>]*>Accept commercial terms<\/button>/);expect(output).not.toContain(">Save price<");expect(output).not.toMatch(/>Free</);
   });
-  it("enables the independent save path for a local enabled and accepted fixture",()=>{
+  it("marks an unchanged accepted price saved and avoids a redundant write",()=>{
     const workspace=coachPricingFixture(true); workspace.acceptance={version:publishedCoachTerms.version,contentHash:publishedCoachTerms.contentHash,acceptedAt:"2026-10-27T00:00:00Z"}; workspace.canRequestPrice=true;
     workspace.pricing.requested={id:coachListingId,optionId:workspace.options[0].id,referenceMoney:workspace.options[0].referenceMoney,acceptedTermsVersion:publishedCoachTerms.version,requestedAt:"2026-10-27T00:00:00Z"};
     const output=html(workspace);expect(output).toMatch(/<button[^>]*type="submit"[^>]*>Save price<\/button>/);
-    expect(output).not.toMatch(/<button[^>]*disabled=""[^>]*>Save price<\/button>/);
-    expect(output).toContain("Commercial terms accepted");
+    expect(output).toMatch(/<button[^>]*disabled=""[^>]*>Save price<\/button>/);expect(output).toContain(">Saved<");
+    expect(output).toContain("Terms accepted");
   });
   it("does not let a disabled native option block the current web price",()=>{
     const workspace=coachPricingFixture(true);
@@ -28,7 +28,7 @@ describe("coach pricing rendering",()=>{
     workspace.pricing.requested={id:coachListingId,optionId:workspace.options[4].id,referenceMoney:workspace.options[4].referenceMoney,acceptedTermsVersion:publishedCoachTerms.version,requestedAt:"2026-10-27T00:00:00Z"};
     const output=html(workspace);
     expect(output).toContain('value="600.00"');
-    expect(output).not.toMatch(/<button[^>]*disabled=""[^>]*>Save price<\/button>/);
+    expect(output).toContain(">Saved<");expect(output).not.toMatch(/<input[^>]*disabled=/);
   });
   it("shows current effective price/version beside a different requested price and setup failure",()=>{
     const workspace=coachPricingFixture();
@@ -36,9 +36,9 @@ describe("coach pricing rendering",()=>{
     workspace.pricing.requested={...request,id:workspace.options[2].id,referenceMoney:workspace.options[2].referenceMoney};
     workspace.requestedOptionCurrent=true;
     workspace.platforms[0]={...workspace.platforms[0],state:"active",effective:request,effectiveVersionId:coachListingId,effectiveVersionNo:1,setupOutcome:"failed",matchesCurrentVersion:false};
-    const output=html(workspace);expect(output).toContain("Saved web price");expect(output).toContain("PHP 400");expect(output).toContain("PHP 200");
+    const output=html(workspace);expect(output).toContain('value="400.00"');expect(output).toContain("PHP 200");
     expect(output).toContain("Content version 1");expect(output).toContain("New-price setup failed");expect(output).toContain("matching verified offer");
-    expect(output).toContain("Apple · Production");expect(output).toContain("Google · Production");expect(output).toContain("Sandbox test details");expect(output).toContain("App-store offer details");expect(output).toContain("Saving a web price does not enable public sales");
+    expect(output).toContain("Apple · Production");expect(output).toContain("Google · Production");expect(output).toContain("Sandbox test details");expect(output).toContain("App-store offer details");expect(output).toContain("Checkout is not open to clients yet");
   });
   it("keeps missing terms distinct from unavailable pricing and provides a pricing-only retry",()=>{
     const output=html(coachPricingFixture(),null);expect(output).toContain("Commercial terms are not available yet");

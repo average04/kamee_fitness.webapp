@@ -43,6 +43,7 @@ async function mount(initial = pricing()) {
   vi.stubGlobal("window", dom.window);
   vi.stubGlobal("document", dom.window.document);
   vi.stubGlobal("navigator", dom.window.navigator);
+  vi.stubGlobal("FormData", dom.window.FormData);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   root = (await import("react-dom/client")).createRoot(document.getElementById("root")!);
   await act(async () => root!.render(createElement(PlanPricingPanel, {
@@ -79,7 +80,7 @@ async function submit() {
 describe("custom coach price input", () => {
   it("submits exact centavos even when every legacy catalogue choice is disabled", async () => {
     await mount();
-    expect(document.querySelector(`label[for="${amountInput().id}"]`)?.textContent).toBe("Web checkout price (PHP)");
+    expect(document.querySelector(`label[for="${amountInput().id}"]`)?.textContent).toBe("Plan price (PHP)");
     expect(amountInput().inputMode).toBe("decimal");
     await typeAmount("499.99");
     expect(button("Save price").disabled).toBe(false);
@@ -113,7 +114,7 @@ describe("custom coach price input", () => {
   });
 
   it("preserves the edited amount through a pricing-only refresh and uses the refreshed revision", async () => {
-    await mount();await typeAmount("499.99");
+    await mount({ ...pricing(), error: coachPricingError("unavailable") });await typeAmount("499.99");
     await act(async () => button("Retry pricing").click());
     expect(amountInput().value).toBe("499.99");
     expect(document.body.textContent).toContain("PHP 300");
@@ -140,7 +141,7 @@ describe("custom coach price input", () => {
     save.mockResolvedValue(result);
     await mount();await typeAmount("499.99");await submit();
     expect(amountInput().value).toBe("499.99");
-    expect(button("Save price").disabled).toBe(true);
+    expect([...document.querySelectorAll("button")].some(element => element.textContent === "Save price")).toBe(false);
     expect(document.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
     expect(accept).not.toHaveBeenCalled();
   });
@@ -159,5 +160,206 @@ describe("custom coach price input", () => {
     await mount();await typeAmount("499.99");await submit();
     expect(document.querySelector('input[name="amount"]')).toBeNull();
     expect(document.body.textContent).toContain("approved coach account");
+  });
+
+  it("shows the terms requirement beside the first price and accepts it separately before exposing Save", async () => {
+    const initial = pricing();
+    initial.data!.workspace.pricing.requested = null;
+    initial.data!.workspace.acceptance = null;
+    initial.data!.workspace.canRequestPrice = false;
+    const accepted = pricing();accepted.data!.workspace.pricing.requested = null;
+    accept.mockResolvedValue({ ...accepted, mutationApplied: true });
+    await mount(initial);await typeAmount("499.99");
+    expect([...document.querySelectorAll("button")].some(element => element.textContent === "Save price")).toBe(false);
+    expect([...document.querySelectorAll("button")].some(element => element.textContent === "Retry pricing")).toBe(false);
+    const checkbox = document.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(checkbox.checked).toBe(false);
+    expect(checkbox.form?.contains(amountInput())).toBe(false);
+    const stores = [...document.querySelectorAll("summary")].find(element => element.textContent === "App-store offer details")!;
+    expect(checkbox.compareDocumentPosition(stores) & dom!.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await act(async () => checkbox.click());
+    await act(async () => checkbox.form!.dispatchEvent(new dom!.window.Event("submit", { bubbles: true, cancelable: true })));
+    expect(accept).toHaveBeenCalledExactlyOnceWith(coachListingId, {version:publishedCoachTerms.version,contentHash:publishedCoachTerms.contentHash}, true);
+    expect(save).not.toHaveBeenCalled();
+    expect(amountInput().value).toBe("499.99");
+    expect(button("Save price").disabled).toBe(false);
+  });
+
+  it("distinguishes a saved price from an unsaved edit without a duplicate overview or healthy retry", async () => {
+    await mount();
+    expect(button("Save price").disabled).toBe(true);
+    expect(document.body.textContent).toContain("Saved");
+    expect(document.body.textContent).not.toContain("Current listing content");
+    expect([...document.querySelectorAll("button")].some(element => element.textContent === "Retry pricing")).toBe(false);
+    await typeAmount("200.0");expect(button("Save price").disabled).toBe(true);
+    await typeAmount("499.99");
+    expect(button("Save price").disabled).toBe(false);
+    expect(document.body.textContent).toContain("Unsaved changes");
+    expect(document.body.textContent).toContain("Current price: PHP 200");
+    await submit();
+    expect(button("Save price").disabled).toBe(true);
+    expect(document.body.textContent).not.toContain("Unsaved changes");
+  });
+
+  it("refreshes a pristine field after an unavailable read while preserving a dirty field", async () => {
+    await mount({ ...pricing(), error: coachPricingError("unavailable") });
+    await act(async () => button("Retry pricing").click());
+    expect(amountInput().value).toBe("300.00");
+    expect(button("Save price").disabled).toBe(true);
+  });
+
+  it("resets checked consent when only the published terms hash changes", async () => {
+    const initial = pricing();initial.data!.workspace.acceptance = null;
+    initial.error = coachPricingError("terms_outdated");
+    const next = pricing();
+    const terms = { ...publishedCoachTerms, contentHash: "b".repeat(64), body: "New exact body." };
+    next.data!.terms = terms;next.data!.workspace.terms = terms;next.data!.workspace.acceptance = null;
+    refresh.mockResolvedValue(next);
+    await mount(initial);await typeAmount("499.99");
+    await act(async () => document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked).toBe(true);
+    await act(async () => button("Retry pricing").click());
+    expect(document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked).toBe(false);
+    expect(amountInput().value).toBe("499.99");
+    expect(accept).not.toHaveBeenCalled();expect(save).not.toHaveBeenCalled();
+  });
+
+  it("names a pending price save and prevents duplicate writes", async () => {
+    let finish!: (value: CoachPricingResult) => void;
+    save.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    await mount();await typeAmount("499.99");await submit();
+    expect(document.body.textContent).toContain("Saving price…");
+    expect(amountInput().disabled).toBe(true);
+    await submit();expect(save).toHaveBeenCalledTimes(1);
+    await act(async () => finish({ ...pricing("49999", "9007199254740994"), mutationApplied: true }));
+    expect(button("Save price").disabled).toBe(true);
+  });
+
+  it("names pending acceptance and keeps it separate from saving, including refresh failure", async () => {
+    let finish!: (value: CoachPricingResult) => void;
+    accept.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const initial = pricing();initial.data!.workspace.acceptance = null;
+    await mount(initial);await typeAmount("499.99");
+    const checkbox = document.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => checkbox.click());
+    const submitTerms = () => checkbox.form!.dispatchEvent(new dom!.window.Event("submit", {bubbles:true,cancelable:true}));
+    await act(async () => { submitTerms();submitTerms(); });
+    expect(document.body.textContent).toContain("Accepting terms…");
+    expect(accept).toHaveBeenCalledTimes(1);expect(save).not.toHaveBeenCalled();
+    expect(amountInput().disabled).toBe(true);expect(checkbox.disabled).toBe(true);
+    await act(async () => finish({error:coachPricingError("unavailable"),mutationApplied:true}));
+    expect(amountInput().value).toBe("499.99");
+    expect(document.body.textContent).toContain("recorded, but refreshed pricing is unavailable");
+    expect(button("Accept commercial terms").disabled).toBe(true);
+    expect(button("Retry pricing").disabled).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("explains a retired read-only price and does not write it", async () => {
+    const initial = pricing();initial.data!.workspace.listingStatus = "retired";
+    await mount(initial);
+    expect(amountInput().disabled).toBe(true);
+    expect(document.body.textContent).toContain("pricing is read-only");
+    expect(document.body.textContent).not.toContain("You can save a price now");
+    expect(button("Save price").disabled).toBe(true);
+    await submit();expect(save).not.toHaveBeenCalled();
+  });
+
+  it("requires a separate same-amount save under newly accepted terms", async () => {
+    const initial = pricing();
+    const terms = {...publishedCoachTerms,version:"seller-v2",contentHash:"b".repeat(64),body:"New exact agreement."};
+    initial.data!.terms=terms;initial.data!.workspace.terms=terms;
+    const accepted = structuredClone(initial);
+    accepted.data!.workspace.acceptance={version:terms.version,contentHash:terms.contentHash,acceptedAt:"2026-12-04T00:00:00Z"};
+    accept.mockResolvedValue({...accepted,mutationApplied:true});
+    const saved = structuredClone(accepted);
+    saved.data!.workspace.pricing.requested!.acceptedTermsVersion=terms.version;
+    saved.data!.workspace.pricing.revision="9007199254740994";
+    save.mockResolvedValue({...saved,mutationApplied:true});
+    await mount(initial);
+    const checkbox=document.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async()=>checkbox.click());
+    await act(async()=>checkbox.form!.dispatchEvent(new dom!.window.Event("submit",{bubbles:true,cancelable:true})));
+    expect(save).not.toHaveBeenCalled();
+    expect(amountInput().value).toBe("200.00");
+    expect(button("Save price").disabled).toBe(false);
+    await submit();
+    expect(save).toHaveBeenCalledExactlyOnceWith({listingId:coachListingId,amountMinor:"20000",expectedRevision:"9007199254740993"});
+    expect(button("Save price").disabled).toBe(true);
+  });
+
+  it("allows the first same-amount web save when revision zero displays a native fallback", async () => {
+    save.mockResolvedValue({...pricing("20000","1"),mutationApplied:true});
+    await mount(pricing("20000","0"));
+    expect(amountInput().value).toBe("200.00");
+    expect(button("Save price").disabled).toBe(false);
+    await submit();
+    expect(save).toHaveBeenCalledExactlyOnceWith({listingId:coachListingId,amountMinor:"20000",expectedRevision:"0"});
+    expect(button("Save price").disabled).toBe(true);
+  });
+
+  it("keeps first-save confirmation uncertain when the write is recorded but its refresh fails", async () => {
+    const initial=pricing("20000","0");initial.data!.workspace.pricing.requested=null;
+    save.mockResolvedValue({error:coachPricingError("unavailable"),mutationApplied:true});
+    await mount(initial);await typeAmount("499.99");await submit();
+    expect(document.body.textContent).toContain("Price confirmation pending");
+    expect(document.body.textContent).not.toContain("No price saved yet");
+    expect(document.body.textContent).not.toContain("Web price saved");
+    expect(amountInput().value).toBe("499.99");
+    expect(button("Save price").disabled).toBe(true);
+    expect(button("Retry pricing").disabled).toBe(false);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false,true])("does not claim a price was recorded when only terms acceptance was recorded (existing price: %s)", async hasPrice => {
+    const initial=pricing("20000",hasPrice?"1":"0");
+    if(!hasPrice) initial.data!.workspace.pricing.requested=null;
+    initial.data!.workspace.acceptance=null;
+    accept.mockResolvedValue({error:coachPricingError("unavailable"),mutationApplied:true});
+    await mount(initial);await typeAmount("499.99");
+    const checkbox=document.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async()=>checkbox.click());
+    await act(async()=>checkbox.form!.dispatchEvent(new dom!.window.Event("submit",{bubbles:true,cancelable:true})));
+    expect(document.body.textContent).toContain(hasPrice?"Current price: PHP 200":"No price saved yet");
+    expect(document.body.textContent).not.toContain("Price confirmation pending");
+    expect(document.body.textContent).not.toContain("Last confirmed price");
+    expect(document.body.textContent).toContain("recorded, but refreshed pricing is unavailable");
+    expect(amountInput().value).toBe("499.99");expect(save).not.toHaveBeenCalled();
+  });
+
+  it.each(["refresh","save"] as const)("does not reuse an earlier acceptance mutation after a thrown %s", async operation => {
+    const initial=pricing("20000","0");
+    initial.data!.workspace.pricing.requested=null;initial.data!.workspace.acceptance=null;
+    const accepted=structuredClone(initial);
+    accepted.data!.workspace.acceptance={...publishedCoachTerms,acceptedAt:"2026-12-04T00:00:00Z"};
+    accept.mockResolvedValue({...accepted,mutationApplied:true,...(operation==="refresh"?{error:coachPricingError("unavailable")}:{})});
+    refresh.mockRejectedValue(new Error("Read unavailable"));
+    save.mockRejectedValue(new Error("Write outcome unknown"));
+    await mount(initial);await typeAmount("499.99");
+    const checkbox=document.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async()=>checkbox.click());
+    await act(async()=>checkbox.form!.dispatchEvent(new dom!.window.Event("submit",{bubbles:true,cancelable:true})));
+    if(operation==="refresh") await act(async()=>button("Retry pricing").click());
+    else await submit();
+    expect(document.body.textContent).toContain("No price saved yet");
+    expect(document.body.textContent).not.toContain("Price confirmation pending");
+    expect(document.body.textContent).not.toContain("recorded, but refreshed pricing is unavailable");
+    expect(document.body.textContent).not.toContain("Web price saved");
+    expect(amountInput().value).toBe("499.99");
+    expect(save).toHaveBeenCalledTimes(operation==="save"?1:0);
+    expect(button("Retry pricing").disabled).toBe(false);
+  });
+
+  it.each(["throw","no-mutation"] as const)("clears prior recorded-save status when a later refresh has %s", async outcome => {
+    const initial=pricing("20000","0");initial.data!.workspace.pricing.requested=null;
+    save.mockResolvedValue({error:coachPricingError("unavailable"),mutationApplied:true});
+    if(outcome==="throw") refresh.mockRejectedValue(new Error("Read unavailable"));
+    else refresh.mockResolvedValue({error:coachPricingError("unavailable")});
+    await mount(initial);await typeAmount("499.99");await submit();
+    expect(document.body.textContent).toContain("Price confirmation pending");
+    await act(async()=>button("Retry pricing").click());
+    expect(document.body.textContent).not.toContain("Price confirmation pending");
+    expect(document.body.textContent).not.toContain("Web price saved");
+    expect(amountInput().value).toBe("499.99");expect(save).toHaveBeenCalledTimes(1);
   });
 });
